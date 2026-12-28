@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en" translate="no">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="google" content="notranslate" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>MineFun Multiplayer Clone</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #4eb5f4; font-family: system-ui, -apple-system, sans-serif; }
+    #crosshair {
+      position: fixed; top: 50%; left: 50%; width: 18px; height: 18px;
+      transform: translate(-50%, -50%); pointer-events: none; z-index: 10;
+    }
+    #crosshair::before, #crosshair::after {
+      content: ""; position: absolute; background: rgba(255,255,255,0.92); box-shadow: 0 0 2px #000;
+    }
+    #crosshair::before { left: 8px; top: 0; width: 2px; height: 18px; }
+    #crosshair::after { top: 8px; left: 0; width: 18px; height: 2px; }
+    #hud {
+      position: fixed; top: 12px; left: 12px; z-index: 10; color: #fff;
+      background: rgba(10, 20, 38, 0.65); padding: 10px 14px; border-radius: 8px;
+      font-size: 13px; line-height: 1.45; pointer-events: none;
+    }
+    #status { margin-top: 6px; color: #86efac; font-weight: 600; }
+    #hotbar {
+      position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+      display: flex; gap: 8px; z-index: 10; background: rgba(10, 20, 38, 0.72);
+      padding: 8px; border-radius: 10px;
+    }
+    .slot {
+      width: 48px; height: 48px; border-radius: 6px; border: 2px solid transparent;
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; font-size: 12px; font-weight: 700; text-shadow: 0 1px 2px #000;
+      cursor: pointer; user-select: none;
+    }
+    .slot.active { border-color: #ffd54f; transform: translateY(-3px); }
+    #overlay {
+      position: fixed; inset: 0; background: rgba(8, 16, 30, 0.72);
+      display: flex; align-items: center; justify-content: center; z-index: 20; color: #fff;
+    }
+    .card {
+      background: #10203a; border: 1px solid rgba(255,255,255,0.18);
+      padding: 28px 32px; border-radius: 14px; max-width: 420px; text-align: center;
+    }
+    .card h1 { font-size: 24px; margin-bottom: 10px; }
+    .card p { font-size: 14px; opacity: 0.9; margin-bottom: 18px; line-height: 1.5; }
+    .card button {
+      background: #22c55e; color: #06210f; border: 0; padding: 12px 22px;
+      border-radius: 8px; font-weight: 700; font-size: 15px; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div id="crosshair"></div>
+  <div id="hud">
+    <div><b>Controls</b></div>
+    <div>WASD: Move · Space: Jump · 1–5: Block</div>
+    <div>Left Click: Break · Right Click: Place</div>
+    <div>R: Reset Server World · ESC: Pause</div>
+    <div id="status">Connecting to server...</div>
+  </div>
+  <div id="hotbar"></div>
+
+  <div id="overlay">
+    <div class="card">
+      <h1>MineFun Multiplayer</h1>
+      <p>Connected to your live server. Click to lock pointer and build with other players.</p>
+      <button id="playBtn">Play Now</button>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module">
+    import * as THREE from "https://unpkg.com/three@0.169.0/build/three.module.js";
+
+    const socket = io();
+    const statusEl = document.getElementById("status");
+    const BLOCK_TYPES = [
+      { name: "Grass", color: 0x4caf50 },
+      { name: "Dirt",  color: 0x8d5b34 },
+      { name: "Stone", color: 0x78828c },
+      { name: "Wood",  color: 0xb07d4f },
+      { name: "Gold",  color: 0xfacc15 },
+    ];
+
+    let selectedType = 0;
+    const hotbarEl = document.getElementById("hotbar");
+    const slots = BLOCK_TYPES.map((b, i) => {
+      const el = document.createElement("div");
+      el.className = "slot" + (i === 0 ? " active" : "");
+      el.style.background = "#" + b.color.toString(16).padStart(6, "0");
+      el.textContent = `${i + 1}`;
+      el.title = b.name;
+      el.onclick = () => selectSlot(i);
+      hotbarEl.appendChild(el);
+      return el;
+    });
+
+    function selectSlot(i) {
+      selectedType = i;
+      slots.forEach((el, idx) => el.classList.toggle("active", idx === i));
+    }
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x4eb5f4);
+    scene.fog = new THREE.Fog(0x4eb5f4, 22, 55);
+
+    const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 100);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.85));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+    dirLight.position.set(18, 30, 14);
+    scene.add(dirLight);
+
+    const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const playerGeo = new THREE.BoxGeometry(0.7, 1.6, 0.7);
+    const blockMeshes = new Map();
+    const remotePlayers = new Map(); // id -> Mesh
+    let myId = null;
+
+    const keyOf = (x, y, z) => `${x},${y},${z}`;
+
+    function addBlock(x, y, z, type) {
+      const k = keyOf(x, y, z);
+      if (blockMeshes.has(k)) return;
+      const mat = new THREE.MeshLambertMaterial({ color: BLOCK_TYPES[type].color });
+      const mesh = new THREE.Mesh(boxGeo, mat);
+      mesh.position.set(x, y, z);
+      mesh.userData = { x, y, z };
+      scene.add(mesh);
+      blockMeshes.set(k, { mesh, type });
+    }
+
+    function removeBlock(x, y, z) {
+      const k = keyOf(x, y, z);
+      const entry = blockMeshes.get(k);
+      if (!entry) return;
+      scene.remove(entry.mesh);
+      entry.mesh.material.dispose();
+      blockMeshes.delete(k);
+    }
+
+    function clearWorld() {
+      for (const [, entry] of blockMeshes) {
+        scene.remove(entry.mesh);
+        entry.mesh.material.dispose();
+      }
+      blockMeshes.clear();
+    }
+
+    function upsertRemotePlayer(p) {
+      if (p.id === myId) return;
+      let mesh = remotePlayers.get(p.id);
+      if (!mesh) {
+        const mat = new THREE.MeshLambertMaterial({ color: p.color || 0xffffff });
+        mesh = new THREE.Mesh(playerGeo, mat);
+        scene.add(mesh);
+        remotePlayers.set(p.id, mesh);
+      }
+      mesh.position.set(p.x, p.y - 0.8, p.z);
+      mesh.rotation.y = p.yaw || 0;
+    }
+
+    function updateStatus() {
+      statusEl.textContent = `Online · Players: ${remotePlayers.size + 1}`;
+    }
+
+    // Socket events
+    socket.on("init", ({ id, blocks, players }) => {
+      myId = id;
+      clearWorld();
+      for (const [x, y, z, type] of blocks) addBlock(x, y, z, type);
+      players.forEach(upsertRemotePlayer);
+      updateStatus();
+    });
+
+    socket.on("playerJoined", (p) => {
+      upsertRemotePlayer(p);
+      updateStatus();
+    });
+
+    socket.on("playerMoved", upsertRemotePlayer);
+
+    socket.on("playerLeft", ({ id }) => {
+      const mesh = remotePlayers.get(id);
+      if (mesh) {
+        scene.remove(mesh);
+        mesh.material.dispose();
+        remotePlayers.delete(id);
+      }
+      updateStatus();
+    });
+
+    socket.on("blockPlaced", ({ x, y, z, type }) => addBlock(x, y, z, type));
+    socket.on("blockBroken", ({ x, y, z }) => removeBlock(x, y, z));
+    socket.on("worldReset", ({ blocks }) => {
+      clearWorld();
+      for (const [x, y, z, type] of blocks) addBlock(x, y, z, type);
+    });
+
+    socket.on("disconnect", () => {
+      statusEl.textContent = "Disconnected from server";
+    });
+
+    // Player & controls
+    const player = { pos: new THREE.Vector3(0, 5, 10), vel: new THREE.Vector3(), yaw: 0, pitch: 0, onGround: false };
+    const keys = {};
+    const overlay = document.getElementById("overlay");
+    document.getElementById("playBtn").onclick = () => renderer.domElement.requestPointerLock?.();
+
+    document.addEventListener("pointerlockchange", () => {
+      overlay.style.display = document.pointerLockElement === renderer.domElement ? "none" : "flex";
+    });
+
+    document.addEventListener("mousemove", (e) => {
+      if (document.pointerLockElement !== renderer.domElement) return;
+      player.yaw -= e.movementX * 0.0022;
+      player.pitch = Math.max(-Math.PI / 2 + 0.05, Math.min(Math.PI / 2 - 0.05, player.pitch - e.movementY * 0.0022));
+    });
+
+    document.addEventListener("keydown", (e) => {
+      keys[e.code] = true;
+      if (e.code.startsWith("Digit")) {
+        const n = Number(e.code.replace("Digit", "")) - 1;
+        if (n >= 0 && n < BLOCK_TYPES.length) selectSlot(n);
+      }
+      if (e.code === "KeyR") socket.emit("resetWorld");
+    });
+    document.addEventListener("keyup", (e) => { keys[e.code] = false; });
+
+    const raycaster = new THREE.Raycaster();
+    renderer.domElement.addEventListener("contextmenu", (e) => e.preventDefault());
+    renderer.domElement.addEventListener("mousedown", (e) => {
+      if (document.pointerLockElement !== renderer.domElement) return;
+      raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+      const meshes = Array.from(blockMeshes.values()).map(v => v.mesh);
+      const hits = raycaster.intersectObjects(meshes, false);
+      if (!hits.length) return;
+      const hit = hits[0];
+      const { x, y, z } = hit.object.userData;
+      if (e.button === 0) {
+        socket.emit("breakBlock", { x, y, z });
+      } else if (e.button === 2 && hit.face) {
+        const nx = x + Math.round(hit.face.normal.x);
+        const ny = y + Math.round(hit.face.normal.y);
+        const nz = z + Math.round(hit.face.normal.z);
+        const distToPlayer = Math.hypot(nx - player.pos.x, ny - (player.pos.y - 0.8), nz - player.pos.z);
+        if (distToPlayer > 1.1) socket.emit("placeBlock", { x: nx, y: ny, z: nz, type: selectedType });
+      }
+    });
+
+    function hasBlockAt(x, y, z) {
+      return blockMeshes.has(keyOf(Math.round(x), Math.round(y), Math.round(z)));
+    }
+
+    let lastTime = performance.now();
+    let lastEmit = 0;
+
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      const forward = new THREE.Vector3(-Math.sin(player.yaw), 0, -Math.cos(player.yaw));
+      const right = new THREE.Vector3(Math.cos(player.yaw), 0, -Math.sin(player.yaw));
+      const move = new THREE.Vector3();
+      if (keys["KeyW"]) move.add(forward);
+      if (keys["KeyS"]) move.sub(forward);
+      if (keys["KeyD"]) move.add(right);
+      if (keys["KeyA"]) move.sub(right);
+      if (move.lengthSq() > 0) move.normalize().multiplyScalar(6.5);
+
+      player.vel.x = move.x;
+      player.vel.z = move.z;
+      player.vel.y -= 18 * dt;
+      if (keys["Space"] && player.onGround) {
+        player.vel.y = 7.5;
+        player.onGround = false;
+      }
+
+      const nextX = player.pos.x + player.vel.x * dt;
+      if (!hasBlockAt(nextX, player.pos.y - 1.2, player.pos.z)) player.pos.x = nextX;
+
+      const nextZ = player.pos.z + player.vel.z * dt;
+      if (!hasBlockAt(player.pos.x, player.pos.y - 1.2, nextZ)) player.pos.z = nextZ;
+
+      const nextY = player.pos.y + player.vel.y * dt;
+      if (player.vel.y < 0 && hasBlockAt(player.pos.x, nextY - 1.6, player.pos.z)) {
+        player.pos.y = Math.round(nextY - 1.6) + 1.6;
+        player.vel.y = 0;
+        player.onGround = true;
+      } else {
+        player.pos.y = nextY;
+        player.onGround = false;
+      }
+
+      if (player.pos.y < -15) {
+        player.pos.set(0, 6, 10);
+        player.vel.set(0, 0, 0);
+      }
+
+      camera.position.copy(player.pos);
+      camera.rotation.order = "YXZ";
+      camera.rotation.y = player.yaw;
+      camera.rotation.x = player.pitch;
+
+      if (now - lastEmit > 50) {
+        socket.emit("move", {
+          x: player.pos.x,
+          y: player.pos.y,
+          z: player.pos.z,
+          yaw: player.yaw,
+        });
+        lastEmit = now;
+      }
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+
+    addEventListener("resize", () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+  </script>
+</body>
+</html>
